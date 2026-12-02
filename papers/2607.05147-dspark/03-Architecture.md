@@ -913,3 +913,175 @@ DSpark 把两个通常分开处理的问题结合起来：模型层面，这个 
 - 本节没有 Figure 或 Table；Algorithm 1 已提取原始 PDF 图像并在阅读对话展示。PNG 尚未提交到 GitHub 二进制目录，来源记录在 figures/README.md。
 
 **已完成：Section 3.2（3.2.1 Confidence Head、3.2.2 Hardware-Aware Prefix Scheduler）。下一单元：Section 3.3 Training，完整翻译公式 (9)–(11)，分析 Cross-Entropy、Total Variation、Confidence 三项损失与位置权重。**
+
+
+---
+
+# Section 3.3 Training — 训练方法与联合优化
+
+> 来源：用户提供的 DSpark arXiv:2607.05147v1 原始 PDF，[第 9 页](https://arxiv.org/pdf/2607.05147v1#page=9) 至 [第 10 页](https://arxiv.org/pdf/2607.05147v1#page=10)，已重新检索原文。公式 (9)–(11) 在第 9 页，公式 (12) 在第 10 页。没有新增 Figure、Table 或算法框。此前进度只预告了公式 (9)–(11)，实际本节包括 (12)。以下原文译文与独立分析分开。
+
+## 一、完整中文翻译
+
+### 第 1 段：训练数据与冻结策略
+
+在训练期间，我们从每个目标序列中随机采样多个锚点位置（Anchor Positions），形成长度为 $\gamma$ 个 Token 的块，作为训练数据。目标模型在整个训练过程中保持冻结。草稿模型共享目标模型的 Embedding 层和语言模型输出头（Language Modeling Head），并同样保持这两个模块冻结。训练过程中，仅更新并行草稿主干网络（Backbone Drafter）、顺序模块（Sequential Block）和置信度预测头（Confidence Head）。
+
+### 第 2 段：训练目标、CE 和 TV Loss
+
+训练目标由三个部分组成：交叉熵损失（Cross-Entropy Loss）$\mathcal L_{\mathrm{ce}}$、分布匹配损失（Distribution-Matching Loss）$\mathcal L_{\mathrm{tv}}$ 和置信度损失（Confidence Loss）$\mathcal L_{\mathrm{conf}}$。这三项损失均采用位置权重
+
+$$
+w_k=\exp(-(k-1)/\gamma)
+$$
+
+（Chen et al., 2026），这种权重设计更加重视草稿块中靠前的位置，因为在基于前缀的验证机制下，靠前的位置对期望接受长度的贡献更大。交叉熵损失 $\mathcal L_{\mathrm{ce}}$ 用于训练草稿模型预测正确的下一个 Token：
+
+$$
+\mathcal L_{\mathrm{ce}}=-\sum_{k=1}^{\gamma}w_k\log p_k^d(x_k^*). \tag{9}
+$$
+
+其中，$x_k^*$ 是真实标签 Token，$p_k^d$ 是草稿模型的概率分布。分布匹配损失 $\mathcal L_{\mathrm{tv}}$ 对草稿模型分布与目标模型分布之间的总变差距离施加惩罚：
+
+$$
+\mathcal L_{\mathrm{tv}}=\sum_{k=1}^{\gamma}w_k\|p_k^d-p_k^t\|_1. \tag{10}
+$$
+
+由于总变差距离是接受率的直接代理指标——每一步的接受概率等于 $1-\frac12\|p^d-p^t\|_1$（Leviathan et al., 2023），因此，最小化 $\mathcal L_{\mathrm{tv}}$ 可以直接最大化期望接受率。
+
+### 第 3 段：置信度损失
+
+置信度损失 $\mathcal L_{\mathrm{conf}}$ 是一种二元交叉熵损失（Binary Cross-Entropy），用于训练置信度预测头预测公式 (8) 中的软接受标签（Soft Acceptance Label）$c_k^*$：
+
+$$
+\mathcal L_{\mathrm{conf}}=-\sum_{k=1}^{\gamma}w_k[c_k^*\log c_k+(1-c_k^*)\log(1-c_k)]. \tag{11}
+$$
+
+### 第 4 段：联合训练目标
+
+整体训练目标是上述三项损失的加权组合（默认权重 $\alpha_{\mathrm{ce}}=0.1$、$\alpha_{\mathrm{tv}}=0.9$、$\alpha_{\mathrm{conf}}=1.0$）：
+
+$$
+\mathcal L=\alpha_{\mathrm{ce}}\mathcal L_{\mathrm{ce}}+\alpha_{\mathrm{tv}}\mathcal L_{\mathrm{tv}}+\alpha_{\mathrm{conf}}\mathcal L_{\mathrm{conf}}. \tag{12}
+$$
+
+**Section 3.3 原文结束。**
+
+## 二、训练架构、数据流与独立分析
+
+### 1. 冻结策略与随机 Anchor
+
+Target、共享 Embedding、共享 LM Head 全部冻结；并行 Backbone、Markov/RNN Sequential Head、Confidence Head 更新。冻结 LM Head 的权重不等于禁止梯度经过该层向草稿特征传播。随机 Anchor 可从同一目标序列中构造多个未来 Token 块，复用 Target Hidden States 与教师分布。例：长度为 12 的序列中选 Anchor 1、4、7，预测其后 4 个 Token（仅示意）。本节未明确 Anchor 数量、Attention Mask 细节、Teacher Forcing 与各损失的梯度截断，不能自行认定官方实现，后续参照 4.1、5.1 与 DeepSpec 源码。
+
+### 2. CE Loss 与 TV Loss 的目标差异
+
+CE 优化真实标签的负对数概率。例：真实标签为 A，预测概率由 0.6 增至 0.9，CE 由 0.511 降至 0.105。然而，对随机推测采样，目标不是让 Draft 对真实标签比 Target 更确信，而是匹配 Target 采样分布。
+
+教学示例（非实验）：Target $p^t=(0.6,0.3,0.1)$；Draft A 相同，Draft B 为 $(0.95,0.04,0.01)$，真实标签为第一个 Token。Draft A 的 CE=0.511、TV=0、接受率=100%；Draft B 的 CE=0.051、TV=0.35、接受率=65%。单样本 CE 更低不意味着接受率更高。
+
+标准 TV Distance 为 $\mathrm{TV}(p,q)=\frac12\sum_v|p(v)-q(v)|$。论文式 (10) 实际是加权 L1，即两倍 TV，这不改变其单项最优解，但影响与其他损失的相对尺度。由公式 (8) 得：
+
+$$
+\mathcal L_{\mathrm{tv}}
+=2\sum_k w_k(1-c_k^*)
+=2\sum_k w_k-2\sum_k w_kc_k^*.
+$$
+
+因 $w_k$ 固定，最小化此项等价于最大化加权单步期望接受率。严格来说，这并不是直接最大化连续前缀期望长度；后者由条件接受率的乘积构成。与 KL 蒸馏相比，TV 和接受率有精确线性关系；KL 同样可进行分布匹配但关系间接，且 KL 非对称、可能无界，TV 对称有界。Section 3.3 不提供 TV 对 KL 的独立优劣实验，数学关系不等于实证训练效果。
+
+### 3. Confidence Head 的解析软标签与 BCE
+
+训练时有 Target 分布，可计算 $c_k^*=1-\frac12\|p_k^d-p_k^t\|_1$；推理时 Confidence Head 仅需草稿特征和前一 Token Embedding，即可近似该条件接受率，不必提前运行目标验证。解析标签避免从实际 accept/reject 伯努利事件获取 0/1 标签时引入的额外采样噪声。两者在理想条件下均可学习期望概率。
+
+固定监督标签 $c^*$，单步 BCE：
+
+$$
+\ell(c)=-c^*\log c-(1-c^*)\log(1-c).
+$$
+
+$$
+\frac{\partial\ell}{\partial c}=\frac{c-c^*}{c(1-c)};\qquad
+\frac{\partial\ell}{\partial z}=c-c^*,\quad c=\sigma(z).
+$$
+
+最优预测为 $c=c^*$（内部点；边界按极限）。软标签即使预测完全正确，BCE 也通常不为零，而等于标签分布熵；例如 $c^*=0.8$ 时最小 BCE 为约 0.5004。不能把训练损失非零直接解释为置信度预测失败。STS 是后续的 post-hoc 校准，不等于此 BCE 训练目标。
+
+### 4. 位置权重与实际前缀边际收益
+
+$w_k=e^{-(k-1)/\gamma}$，三项损失都使用该位置权重。假设 $\gamma=16$，位置 1/2/4/8/12/16 的权重约为 1.000/0.939/0.829/0.646/0.503/0.392，首末比约 2.55。前部拒绝会使后部候选无法直接接受，所以靠前位置通常更重要。
+
+对 Section 3.2 的期望输出长度：
+
+$$
+\mathbb E[\tau]=1+\sum_{j=1}^\gamma\prod_{i=1}^{j}c_i
+$$
+
+独立推导边际收益：
+
+$$
+\frac{\partial\mathbb E[\tau]}{\partial c_k}=
+\left(\prod_{i<k}c_i\right)
+\left(1+\sum_{j=k+1}^\gamma\prod_{i=k+1}^jc_i\right).
+$$
+
+例如 4 个位置的条件接受率均为 0.8，四个边际贡献分别为 2.952/1.952/1.152/0.512。注意这是教学假设；指数位置权重是固定启发式，并非真实边际贡献的精确公式。实际接受率分布不同时，权重与真实收益也可能不同。
+
+### 5. 联合损失和梯度路径
+
+默认组合为 0.1 CE + 0.9 TV + 1.0 Confidence；这些系数不是实际损失/梯度占比。原文未在 3.3 证明具体权重最优。Confidence Head 输入有 Backbone 隐状态和 Sequential Head 的 Embedding，若不截断梯度，BCE 可能更新共享的上游参数。软标签又依赖正在训练的 Draft 分布，若作为固定监督信号使用，应考虑对标签执行 detach，避免从目标路径反传改变损失含义。**论文 3.3 未明示 detach/stop-gradient 细节，不声称官方实现采用特定策略。**
+
+### 6. PyTorch 教学实现
+
+假设 Draft Logits 已经由 Sequential Head 修正，形状 [B,gamma,V]；Target Logits 同形；target_ids 和 confidence_logits 均为 [B,gamma]。以下采用 FP32 概率计算、固定监督标签 detach、BCEWithLogits、按块均值。是解释公式的独立示例，不是 DeepSpec 官方复现。
+
+    import torch
+    import torch.nn.functional as F
+
+    def dspark_loss(draft_logits, target_logits, target_ids,
+                    confidence_logits, alpha_ce=0.1,
+                    alpha_tv=0.9, alpha_conf=1.0):
+        B, gamma, V = draft_logits.shape
+        draft_logits = draft_logits.float()
+        target_logits = target_logits.detach().float()
+        confidence_logits = confidence_logits.float()
+        k = torch.arange(gamma, device=draft_logits.device,
+                         dtype=torch.float32)
+        weights = torch.exp(-k / gamma)
+        ce = F.cross_entropy(draft_logits.reshape(-1, V),
+                             target_ids.reshape(-1),
+                             reduction="none").reshape(B, gamma)
+        p_d = F.softmax(draft_logits, dim=-1)
+        p_t = F.softmax(target_logits, dim=-1)
+        l1_distance = (p_d - p_t).abs().sum(dim=-1)
+        tv = l1_distance
+        confidence_target = (1 - 0.5 * l1_distance.detach()).clamp(0, 1)
+        conf = F.binary_cross_entropy_with_logits(
+            confidence_logits, confidence_target, reduction="none")
+        loss_ce = (ce * weights).sum(dim=-1).mean()
+        loss_tv = (tv * weights).sum(dim=-1).mean()
+        loss_conf = (conf * weights).sum(dim=-1).mean()
+        loss = alpha_ce * loss_ce + alpha_tv * loss_tv + alpha_conf * loss_conf
+        return {"loss": loss, "loss_ce": loss_ce, "loss_tv": loss_tv,
+                "loss_conf": loss_conf,
+                "mean_acceptance": confidence_target.mean()}
+
+工程显存：假设 B=64、gamma=16、V=150000，单个概率张量 153.6M 元素，BF16 307.2 MB、FP32 614.4 MB（十进制单位）。两个 FP32 概率张量约 1.23 GB，未计 logits、差值、梯度与激活。大词表训练应考虑分块、融合或词表并行，但不能简单 Top-k 截断而声称 L1 不变。该估算不是论文实测。
+
+### 7. 与已读论文联系
+
+| 方法 | 训练重点 | Target 冻结情况 |
+| --- | --- | --- |
+| [Medusa](../2401.10774-medusa/README.md) | 多未来 Token Heads CE，部分方案蒸馏 | Medusa-1 冻结；Medusa-2 联合微调 |
+| [EAGLE](../2401.15077-eagle/README.md) | Hidden Feature Regression + Soft-label CE | 冻结 |
+| [DFlash](../2602.06036-dflash/README.md) | 随机 Anchor、位置加权 Token 预测、并行 Mask Block | 冻结 |
+| DSpark | CE + TV + Confidence BCE；并行 Backbone 与轻量顺序头联合训练 | 冻结 |
+
+DSpark 从草稿架构延伸到系统调度的关键在于训练时学习接受概率，供推理时 STS 校准和 Scheduler 使用。
+
+## 三、本节小结与断点
+
+- 三项损失、指数位置权重、公式 (9)–(12) 均已完整翻译；损失系数 0.1/0.9/1.0。
+- TV Loss 实际使用两倍 TV 的 L1 距离，直接对应加权单步期望接受率；不等于直接最大化整段前缀期望长度。
+- Confidence 使用解析软标签，避免额外采样噪声；BCE 最优预测等于标签，软标签最优 BCE 不一定为零。
+- 梯度截断、teacher forcing、采样数量等实现细节未在本节明确，保留待核实。
+- Section 3 Architecture 全部完成。下一单元：Section 4 Experiments，先读 4.1 Experimental Setup，PDF 第 10 页起。
